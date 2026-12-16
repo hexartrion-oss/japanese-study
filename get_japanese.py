@@ -458,13 +458,12 @@ def _get_topic_pool(label: str) -> list:
 
 # ── Gemini API 공통 호출 ──────────────────────────────
 # gemini-2.0-flash / gemini-2.0-flash-lite는 2026-06-01부로 Google이 서비스 종료함.
-# 2.5세대를 우선 유지하고, gemini-3-flash-preview를 2.5-flash-lite 다음
-# 폴백으로 추가(실제 호출 검증 완료 — 1차 시도에서 20문장 정상 생성,
-# thinking 절단 없음). 마지막 폴백은 3.5 → 3.6 순으로 유지.
+# gemini-3-flash-preview도 404(2026-12-16 확인)로 더는 쓸 수 없어 제외함.
+# 2.5세대를 우선 유지하고, 마지막 폴백은 3.5 → 3.6 순으로 유지.
 # gemini-3.6-flash는 3.5가 서비스 종료되는 경우를 대비한 예비 폴백 —
 # 아직 사용 이력이 없다면 무료 등급에서 실제로 제공되는지 미검증 상태이니
 # 이 모델까지 폴백이 내려가는 로그가 보이면 결과를 확인할 것.
-_GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.6-flash"]
+_GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash"]
 
 class GeminiClient:
     """Gemini 호출 의존성. 모델 목록·재시도 정책을 바꿀 때는 호출부 함수 본문을
@@ -970,9 +969,9 @@ class StudyHistoryStore:
             candidates = pool
         return random.sample(candidates, min(n, len(candidates)))
 
-def _gemini_study_focus(business: bool, gemini: GeminiClient,
+def _gemini_study_focus(theme: str, business: bool, gemini: GeminiClient,
                         history: StudyHistoryStore, include_idiom: bool = True) -> list:
-    """오늘의 학습 항목을 Gemini가 능동 선정. (종류, 표시문, 검증키) 리스트 반환.
+    """주제(theme)에 자연스럽게 어울리는 학습 항목을 Gemini가 능동 선정. (종류, 표시문, 검증키) 리스트 반환.
     JLPT N1/N0: N1 문법 3 + 관용표현 2 / JPT 800·900: N1 문법 3만 (관용 제외 —
     JPT는 관용표현을 배우는 용도가 아님). 실패 시 고정 풀 폴백.
     직전까지 다룬 항목(최근 window회)은 프롬프트에서 회피 지시하고,
@@ -1002,7 +1001,11 @@ def _gemini_study_focus(business: bool, gemini: GeminiClient,
         avoid_part += f"・文法は直近で既に扱った次の項目と同じものを選ばないこと：{avoid_grammar}\n"
     if avoid_idiom:
         avoid_part += f"・慣用表現は直近で既に扱った次の項目と同じものを選ばないこと：{avoid_idiom}\n"
-    prompt = f"""あなたは日本語教育の専門家です。今日の読み物に組み込む学習項目を、あなた自身が自由に選んでください。
+    prompt = f"""あなたは日本語教育の専門家です。次のテーマの読み物に添える学習項目を選んでください。
+
+【テーマ】「{theme}」（{'ビジネス文書' if business else 'だ・である調の解説記事'}）
+
+このテーマの文章の中で、無理なく自然に使える項目だけを選ぶこと。テーマや文体に合わない項目は選ばないこと。
 学習者が毎回新しい語彙・表現に触れられるよう、同じ項目の繰り返しを避けることが重要です。
 
 {items_part}
@@ -1262,7 +1265,7 @@ def write_story_with_gemini(theme: str, label: str, gemini: GeminiClient,
 # ── 문법 검수 ─────────────────────────────────────────
 # 글을 쓴 모델(gemini-2.5-flash)이 자기 글을 검수하지 않도록 다른 모델을 먼저 쓴다.
 # 성능이 낮은 flash-lite는 검수에 쓰지 않는다.
-_PROOFREAD_MODELS = ["gemini-3-flash-preview", "gemini-3.5-flash", "gemini-2.5-flash"]
+_PROOFREAD_MODELS = ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-2.5-flash"]
 _PROOFREAD_ROUNDS = 3  # 검사 횟수 상한 (검사 → 교정 → 재검사 → 교정 → 재검사)
 # 검수기 점검용 오문 — 매번 1개를 섞어 보내고, 이를 못 잡으면 그 검수 결과를 믿지 않는다.
 # (모두 과거에 실제로 생성된 오문이다)
@@ -1375,14 +1378,6 @@ def fetch_study_lines(label: str, deps: "Deps", force_business: bool = False) ->
     use_rss = label in RSS_LEVELS
     keigo_business = False
 
-    # 학습 포커스: JLPT N1/N0 = 문법 3 + 관용 2, JPT 800/900 = 문법 3만 (관용 제외)
-    study_focus = []
-    if label in {"JLPT N1", "JLPT N0"}:
-        study_focus = _gemini_study_focus(force_business, deps.gemini, deps.history)
-    elif label in {"JPT 800", "JPT 900"}:
-        study_focus = _gemini_study_focus(force_business, deps.gemini, deps.history,
-                                          include_idiom=False)
-
     if force_business:
         selected_title, selected_url = pick_topic(label)
         title_pairs = [(selected_title, selected_url)]
@@ -1417,8 +1412,17 @@ def fetch_study_lines(label: str, deps: "Deps", force_business: bool = False) ->
     sentences = []
     tried_titles = {selected_title}
 
+    # 학습 포커스: JLPT N1/N0 = 문법 3 + 관용 2, JPT 800/900 = 문법 3만 (관용 제외).
+    # 주제가 정해진 뒤에 고르고, 주제가 바뀌면 다시 고른다.
+    study_focus = []
+    focus_theme = None
+
     _MAX_ATTEMPTS = 4
     for attempt in range(_MAX_ATTEMPTS):
+        if label in KEIGO_LEVELS and focus_theme != selected_title:
+            study_focus = _gemini_study_focus(selected_title, force_business, deps.gemini, deps.history,
+                                              include_idiom=label in {"JLPT N1", "JLPT N0"})
+            focus_theme = selected_title
         raw_lines = write_story_with_gemini(selected_title, label, deps.gemini, deps.history,
                                             attempt=attempt,
                                             business_doc=keigo_business,
