@@ -8,6 +8,7 @@ import random
 import smtplib
 import datetime
 import platform
+from email.utils import parsedate_to_datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.base import MIMEBase
 from email.mime.text import MIMEText
@@ -55,6 +56,10 @@ STUDY_HISTORY_WINDOW = 20
 ENDING_PHRASE_LEN = 8
 ENDING_PHRASE_WINDOW = 10
 ENDING_PHRASE_MIN_RUNS = 3
+# 같은 뉴스 기사 재사용 방지용 — 최근 채택한 기사(제목·URL) 보관 개수 (평일 기준 약 1년 이상)
+ARTICLE_HISTORY_WINDOW = 300
+# 이보다 오래된 기사는 쓰지 않는다. 피드 갱신이 멈추면 같은 기사만 돌게 되므로 그 감지도 겸한다.
+ARTICLE_MAX_AGE_DAYS = 7
 
 # ── 수동 실행(workflow_dispatch) 전용 설정 ─────────────
 # 아래 기능은 전부 수동 실행에서만 발동한다. 스케줄 실행은 기존 동작 그대로.
@@ -82,14 +87,15 @@ HEADERS = {
 }
 
 # N2 이상만 사용하는 NHK RSS
+# (구 주소 www3.nhk.or.jp/rss/news/ 는 응답은 하지만 2026-08-09 이후 갱신이 멈췄다)
 NHK_RSS_LIST = [
-    "https://www3.nhk.or.jp/rss/news/cat0.xml",
-    "https://www3.nhk.or.jp/rss/news/cat1.xml",
-    "https://www3.nhk.or.jp/rss/news/cat2.xml",
-    "https://www3.nhk.or.jp/rss/news/cat3.xml",
-    "https://www3.nhk.or.jp/rss/news/cat4.xml",
-    "https://www3.nhk.or.jp/rss/news/cat5.xml",
-    "https://www3.nhk.or.jp/rss/news/cat6.xml",
+    "https://news.web.nhk/n-data/conf/na/rss/cat0.xml",
+    "https://news.web.nhk/n-data/conf/na/rss/cat1.xml",
+    "https://news.web.nhk/n-data/conf/na/rss/cat2.xml",
+    "https://news.web.nhk/n-data/conf/na/rss/cat3.xml",
+    "https://news.web.nhk/n-data/conf/na/rss/cat4.xml",
+    "https://news.web.nhk/n-data/conf/na/rss/cat5.xml",
+    "https://news.web.nhk/n-data/conf/na/rss/cat6.xml",
 ]
 
 # Gemini 안전필터가 차단할 가능성 높은 키워드 (N2 이상 RSS용)
@@ -717,6 +723,17 @@ def pick_topic(label: str) -> tuple:
     return topic, ""
 
 # ── N2 이상: NHK RSS 크롤링 ──────────────────────────
+def _is_stale(pub_date: str) -> bool:
+    """기사 발행일이 ARTICLE_MAX_AGE_DAYS보다 오래됐는지. 날짜를 읽을 수 없으면 통과시킨다."""
+    try:
+        published = parsedate_to_datetime(pub_date)
+    except (TypeError, ValueError):
+        return False
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=datetime.timezone.utc)
+    age = datetime.datetime.now(datetime.timezone.utc) - published
+    return age > datetime.timedelta(days=ARTICLE_MAX_AGE_DAYS)
+
 class NewsSource:
     """뉴스 제목 수집 의존성. 피드 목록·필터·수집 방식을 바꿀 때는 호출부를
     고치는 대신 이 클래스를 교체(또는 다른 구현을 주입)한다."""
@@ -726,9 +743,13 @@ class NewsSource:
         self.headers = dict(headers) if headers else dict(HEADERS)
         self.timeout = timeout
 
-    def fetch_titles(self, count: int = 10) -> list:
-        """RSS에서 뉴스 제목 수집. 차단 키워드 포함 제목은 미리 제거."""
+    def fetch_titles(self, count: int = 10, used_articles: list = None) -> list:
+        """RSS에서 뉴스 제목 수집. 차단 키워드 포함 제목, 이미 사용한 기사
+        (제목 또는 URL 일치), 오래된 기사는 미리 제거."""
         collected = []
+        # 같은 기사가 여러 피드에 실리므로 이번에 수집한 것도 seen에 더해 중복을 막는다
+        seen = {v for a in (used_articles or []) for v in (a["title"], a["url"]) if v}
+        skipped_used = skipped_stale = 0
         rss_urls = self.feeds[:]
         random.shuffle(rss_urls)
         for rss_url in rss_urls:
@@ -737,7 +758,7 @@ class NewsSource:
             try:
                 r = requests.get(rss_url, headers=self.headers, timeout=self.timeout)
                 r.raise_for_status()
-                soup = BeautifulSoup(r.text, "xml")
+                soup = BeautifulSoup(r.content, "xml")
                 items = soup.find_all("item")
                 random.shuffle(items)
                 for item in items:
@@ -749,15 +770,26 @@ class NewsSource:
                     url = l.text.strip()
                     if not is_japanese(title):
                         continue
+                    if title in seen or url in seen:
+                        skipped_used += 1
+                        continue
+                    d = item.find("pubDate")
+                    if d and _is_stale(d.text.strip()):
+                        skipped_stale += 1
+                        continue
                     if has_block_keyword(title):
                         print(f"[RSS 필터] 차단 키워드 포함 제목 제외: {title}")
                         continue
                     collected.append((title, url))
+                    seen.update((title, url))
                     if len(collected) >= count:
                         break
             except Exception as e:
                 print(f"RSS crawl failed ({rss_url}): {e}")
-        print(f"RSS 수집 완료: {len(collected)}개")
+        _rlog(f"RSS 수집 완료: {len(collected)}개"
+              f" (중복 제외 {skipped_used}개, {ARTICLE_MAX_AGE_DAYS}일 경과 제외 {skipped_stale}개)")
+        if not collected and skipped_stale:
+            _rlog("[경고] RSS에 최근 기사가 없음 — 피드 갱신 중단 의심, NHK RSS 주소 변경 여부 확인 필요")
         return collected
 
 def select_title_with_gemini(title_pairs: list, label: str, gemini: GeminiClient) -> tuple:
@@ -874,9 +906,11 @@ class StudyHistoryStore:
                 "grammar": [str(x) for x in data.get("grammar", [])],
                 "idiom": [str(x) for x in data.get("idiom", [])],
                 "ending_phrases": [[str(p) for p in run] for run in data.get("ending_phrases", [])],
+                "articles": [{"title": str(a.get("title", "")), "url": str(a.get("url", ""))}
+                             for a in data.get("articles", [])],
             }
         except (OSError, ValueError):
-            return {"grammar": [], "idiom": [], "ending_phrases": []}
+            return {"grammar": [], "idiom": [], "ending_phrases": [], "articles": []}
 
     def extract_ending_phrases(self, sentences: list) -> list:
         """문장별 끝맺음 마지막 ending_len자(종결부호 제외)를 추출.
@@ -901,8 +935,8 @@ class StudyHistoryStore:
                 counts[p] = counts.get(p, 0) + 1
         return [p for p, c in counts.items() if c >= self.ending_min_runs]
 
-    def record(self, study_focus: list, sentences: list):
-        """오늘 실제로 채택된 학습 항목과 문장 끝맺음 구절을 이력에 반영하고
+    def record(self, study_focus: list, sentences: list, title: str = "", url: str = ""):
+        """오늘 실제로 채택된 학습 항목, 문장 끝맺음 구절, 뉴스 기사(url이 있을 때만)를 이력에 반영하고
         각각 최근 윈도우만 남겨 저장. 실패해도 본 실행(PDF/메일 발송)에 영향
         주지 않도록 예외를 삼킨다."""
         hist = self.load()
@@ -915,6 +949,8 @@ class StudyHistoryStore:
         ending_phrases = self.extract_ending_phrases(sentences)
         if ending_phrases:
             hist["ending_phrases"] = (hist["ending_phrases"] + [ending_phrases])[-self.ending_window:]
+        if url:
+            hist["articles"] = (hist["articles"] + [{"title": title, "url": url}])[-ARTICLE_HISTORY_WINDOW:]
         try:
             with open(self.path, "w", encoding="utf-8") as f:
                 json.dump(hist, f, ensure_ascii=False, indent=2)
@@ -1254,9 +1290,10 @@ def fetch_study_lines(label: str, deps: "Deps", force_business: bool = False) ->
         keigo_business = True
 
     if use_rss:
-        title_pairs = deps.news.fetch_titles(count=10)
+        title_pairs = deps.news.fetch_titles(
+            count=10, used_articles=deps.history.load()["articles"])
         if not title_pairs:
-            print("[RSS 실패] 폴백 주제 사용")
+            _rlog("[RSS 실패] 폴백 주제 사용")
             # RSS 폴백은 논술체 생성 경로이므로 논술형 주제로 통일
             fallback = {
                 "JLPT N2": "仕事と社会生活", "JPT 600": "仕事と社会生活",
@@ -1308,7 +1345,8 @@ def fetch_study_lines(label: str, deps: "Deps", force_business: bool = False) ->
                 if study_focus:
                     text = "".join(sentences)
                     used_focus = [item for item in study_focus if item[2] and item[2] in text]
-                deps.history.record(used_focus, sentences)
+                deps.history.record(used_focus, sentences,
+                                    title=selected_title, url=selected_url)
                 return selected_title, selected_url, sentences, keigo_business
 
             if use_rss and len(title_pairs) > 1:
