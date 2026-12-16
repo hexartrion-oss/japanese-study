@@ -479,8 +479,10 @@ class GeminiClient:
         """SDK 미설치·키 미설정 시 False — 호출부의 조기 반환 판단에 사용."""
         return bool(GEMINI_AVAILABLE and self.api_key)
 
-    def generate(self, prompt: str, temperature: float = 0.1, max_tokens: int = 1024) -> str:
-        """quota/503 오류 시 대기 후 재시도, 모델 폴백 포함."""
+    def generate(self, prompt: str, temperature: float = 0.1, max_tokens: int = 1024,
+                 json_output: bool = False, thinking_budget: int = 0) -> str:
+        """quota/503 오류 시 대기 후 재시도, 모델 폴백 포함.
+        thinking_budget은 2.5 계열에만 적용된다(max_tokens를 함께 소모하므로 여유를 둘 것)."""
         if not self.available:
             return ""
         client = google_genai.Client(api_key=self.api_key)
@@ -497,8 +499,10 @@ class GeminiClient:
                     # 응답이 절단(5~7줄)되므로 thinking을 비활성화
                     if "2.5" in model_id:
                         config_kwargs["thinking_config"] = genai_types.ThinkingConfig(
-                            thinking_budget=0
+                            thinking_budget=thinking_budget
                         )
+                    if json_output:
+                        config_kwargs["response_mime_type"] = "application/json"
                     response = client.models.generate_content(
                         model=model_id,
                         contents=prompt,
@@ -1065,7 +1069,7 @@ def write_story_with_gemini(theme: str, label: str, gemini: GeminiClient,
             seed_lines = (
                 f"・「{_sd}」の本文として書くこと"
                 f"（件名・宛名・挨拶・署名は書かない）\n"
-                f"・今日の敬語フォーカス：次の2種類の敬語表現を本文の中で必ず自然に使うこと\n"
+                f"・今日の敬語フォーカス：次の2種類の敬語表現のうち、場面に自然に合うものを正確に使うこと（無理に使わない）\n"
                 f"　　1. {_sf[0]}\n"
                 f"　　2. {_sf[1]}"
             )
@@ -1117,7 +1121,7 @@ def write_story_with_gemini(theme: str, label: str, gemini: GeminiClient,
   丁寧語（「〜でございます」「〜ております」等）を自然に組み合わせて使うこと
 ・ビジネスメール・報告書・依頼文・議事録など実際の実務場面で使われる表現を中心にすること
 ・文末表現の偏り禁止：「〜申し上げます」「〜所存です」「〜いたします」「〜させていただきます」「〜てまいります」など、同じ文末表現は文書全体で2回まで。同じ文末を2文連続で使わない
-・謙譲語だけに偏らず、読み手・相手（社外の取引先・顧客）の行為への尊敬語（ご覧になる・おっしゃる・お越しになる・ご確認なさる等）も3文以上で使うこと
+・謙譲語だけに偏らず、読み手・相手（社外の取引先・顧客）の行為への尊敬語（ご覧になる・おっしゃる・お越しになる・ご確認なさる等）も場面に応じて自然に使うこと
 {_NO_FILLER_RULE}
 ・感情描写や登場人物の心理描写は禁止"""
         scene_instruction = "に関するビジネス文書（敬語を用いた実務文）"
@@ -1206,13 +1210,15 @@ def write_story_with_gemini(theme: str, label: str, gemini: GeminiClient,
     if study_focus:
         _g = [d for k, d, _ in study_focus if k == "문법"]
         _i = [d for k, d, _ in study_focus if k == "관용"]
-        extra_block += "【今日の学習項目 — 本文に必ず織り込むこと】\n"
+        extra_block += "【今日の学習項目の候補 — テーマと文脈に自然に合うものだけ使うこと】\n"
         if _g:
-            extra_block += ("・次のN1文法パターンをそれぞれ1回以上、自然な文脈で使うこと\n"
+            extra_block += ("・N1文法パターンの候補\n"
                             + "".join(f"　　・{x}\n" for x in _g))
         if _i:
-            extra_block += ("・次の慣用表現をそれぞれ1回以上、自然な文脈で使うこと\n"
+            extra_block += ("・慣用表現の候補\n"
                             + "".join(f"　　・{x}\n" for x in _i))
+        extra_block += ("・全部使う必要はない。合うものがなければ一つも使わなくてよい\n"
+                        "・使う場合は、活用・接続・意味を正確に守ること\n")
     avoid_endings = history.overused_endings()
     if avoid_endings:
         _rlog(f"[문말 회피] 최근 {history.ending_min_runs}회 이상 반복된 표현 회피 지시: "
@@ -1253,6 +1259,101 @@ def write_story_with_gemini(theme: str, label: str, gemini: GeminiClient,
 
     return raw_lines
 
+# ── 문법 검수 ─────────────────────────────────────────
+# 글을 쓴 모델(gemini-2.5-flash)이 자기 글을 검수하지 않도록 다른 모델을 먼저 쓴다.
+# 성능이 낮은 flash-lite는 검수에 쓰지 않는다.
+_PROOFREAD_MODELS = ["gemini-3-flash-preview", "gemini-3.5-flash", "gemini-2.5-flash"]
+_PROOFREAD_ROUNDS = 3  # 검사 횟수 상한 (검사 → 교정 → 재검사 → 교정 → 재검사)
+# 검수기 점검용 오문 — 매번 1개를 섞어 보내고, 이를 못 잡으면 그 검수 결과를 믿지 않는다.
+# (모두 과거에 실제로 생성된 오문이다)
+_PROOFREAD_CANARIES = [
+    "深刻な課題を解決すべくして、主要な国際団体は新しい基準の策定に乗り出した。",
+    "大規模な協定の締結には数年を要することが多く、道のりは決して平坦くもなんともない。",
+    "保護主義的な姿勢に固執することは、長期的な国益につながるまじきことと言える。",
+]
+
+class ProofreadUnavailable(RuntimeError):
+    """검수를 실행하지 못했거나 결과를 믿을 수 없음 — 발송하지 않고 실행을 실패 처리한다."""
+
+class Proofreader:
+    """문법 검수 의존성. 검수 모델·방식을 바꿀 때는 호출부를 고치는 대신
+    이 클래스를 교체(또는 다른 구현을 주입)한다."""
+
+    def __init__(self, gemini: GeminiClient = None, rounds: int = _PROOFREAD_ROUNDS):
+        self.gemini = gemini or GeminiClient(models=_PROOFREAD_MODELS)
+        self.rounds = rounds
+
+    def _ask(self, prompt: str, count: int) -> list:
+        """검수 요청 1회. 형식이 올바른 오류 목록을 반환하고, 아니면 None."""
+        raw = self.gemini.generate(prompt, temperature=0.0, max_tokens=12000,
+                                   json_output=True, thinking_budget=4096)
+        try:
+            data = json.loads(raw)
+            if data["checked"] != count:
+                return None
+            return [{"line": int(e["line"]), "wrong": str(e["wrong"]),
+                     "corrected": sanitize_text(str(e["corrected"])).strip(),
+                     "reason": str(e["reason"])} for e in data["errors"]]
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    def _find_errors(self, sentences: list, study_focus: list) -> list:
+        """문장별 오류 목록. 점검용 오문을 놓치거나 응답이 깨지면 1회 더 시도한다."""
+        for canary in random.sample(_PROOFREAD_CANARIES, 2):
+            lines = sentences + [canary]
+            numbered = "\n".join(f"{i}. {x}" for i, x in enumerate(lines, 1))
+            focus = "".join(f"・{d}\n" for _, d, _ in (study_focus or [])) or "・なし\n"
+            errors = self._ask(f"""あなたは日本語教材の校正者です。学習者に誤った日本語を教えないことが目的です。
+次の番号付きの各文を1文ずつ独立に調べ、明らかな誤りだけを報告してください。
+
+【調べること】
+・活用、接続、助詞、呼応の誤り
+・文法パターンや慣用表現の、形・意味・使う場面の誤り（実際には使われない言い方を含む）
+・語の意味の誤り、主語と述語のねじれ
+
+【報告しないこと】
+・文体の好みや、正しい文をより良くするだけの提案
+・文の内容や事実関係
+
+【学習項目】次の項目は無理に使われて誤用になりやすいので、特に注意して調べること
+{focus}
+【修正のしかた】
+・文体と意味を保ち、誤りのない自然な1文に直す
+・学習項目がその文脈に合わない場合は、その項目を使わない普通の言い方に直す
+
+【文】
+{numbered}
+
+【出力形式】次のJSONだけを出力する。誤りがなければerrorsは空の配列にする
+{{"checked": 調べた文の総数, "errors": [{{"line": 番号, "wrong": "誤っている部分", "corrected": "修正後の文全体", "reason": "理由（韓国語で短く）"}}]}}""", len(lines))
+            if errors is None:
+                _rlog("[문법 검수] 응답 없음 또는 형식 오류")
+                continue
+            if not any(e["line"] == len(lines) for e in errors):
+                _rlog(f"[문법 검수] 점검용 오문을 놓침 — 결과를 신뢰하지 않음: {canary}")
+                continue
+            return [e for e in errors if e["line"] != len(lines)]
+        raise ProofreadUnavailable("[중단] 문법 검수를 완료하지 못해 PDF/이메일 전송을 건너뜁니다.")
+
+    def proofread(self, sentences: list, study_focus: list = None) -> list:
+        """오류가 하나도 없다고 확인된 본문을 반환. 교정해도 오류가 남으면 빈 리스트."""
+        result = list(sentences)
+        for round_no in range(1, self.rounds + 1):
+            # A/B 제목 줄은 검수 대상이 아니므로 본문 위치만 뽑아 번호를 붙인다
+            body = [i for i, x in enumerate(result) if x not in _SECTION_HEADERS]
+            errors = self._find_errors([result[i] for i in body], study_focus)
+            if not errors:
+                _rlog(f"[문법 검수] 통과 ({round_no}회차, {len(body)}문장)")
+                return result
+            for e in errors:
+                _rlog(f"[문법 검수] {round_no}회차 오류: {e['wrong']} → {e['corrected']} ({e['reason']})")
+                fixed = e["corrected"]
+                if (1 <= e["line"] <= len(body) and "\n" not in fixed and is_japanese(fixed)
+                        and len(fixed) >= 10 and _sentence_ends_properly(fixed)):
+                    result[body[e["line"] - 1]] = fixed
+        _rlog(f"[문법 검수] {self.rounds}회 검사 후에도 오류가 남음 — 이 글은 사용하지 않음")
+        return []
+
 # ── 메인 흐름 ─────────────────────────────────────────
 def _retry_theme(label: str, tried_titles: set) -> str:
     """재시도용 새 주제를 주제 풀에서 선택 (중복 회피). 호출부 2곳 공용."""
@@ -1267,7 +1368,7 @@ def fetch_study_lines(label: str, deps: "Deps", force_business: bool = False) ->
     N3/N4: 주제 풀 → 바로 문장 생성
     N2 이상: NHK RSS → 제목 선택 → 문장 생성
     Gemini 503/안전필터 차단 시 → 다른 주제로 재시도
-    deps: 외부 의존성 묶음(Gemini·이력 저장소·뉴스 소스) — 테스트/교체 시 이것만 바꾼다.
+    deps: 외부 의존성 묶음(Gemini·이력 저장소·뉴스 소스·문법 검수) — 테스트/교체 시 이것만 바꾼다.
     force_business: (경어) 카테고리 전용 — 비즈니스 상황 + 경어 문서 강제.
     경어 발동 경로는 이것 하나뿐이다 (확률 굴림 폐지, 무표기·JPT 레벨은 전부 논술체).
     """
@@ -1325,21 +1426,15 @@ def fetch_study_lines(label: str, deps: "Deps", force_business: bool = False) ->
 
         if raw_lines:
             sentences = validate_sentences(raw_lines, label, keigo_doc=keigo_business)
+            if sentences:
+                sentences = deps.proofreader.proofread(sentences, study_focus)
+                if sentences:
+                    sentences = validate_sentences(sentences, label, keigo_doc=keigo_business)
             if sentences and study_focus:
-                # 과반 게이트: 항목 과반 이상 실제 사용되어야 채택 (5개→3, 3개→2).
-                # 단, 마지막 시도는 미달이어도 완화 채택 (당일 발송 실패 방지)
-                _need = len(study_focus) // 2 + 1
+                # 사용 개수는 기록만 한다. 미달을 이유로 다시 쓰게 하면 억지 사용(오문)을 부른다.
                 used, missing = _focus_usage(sentences, study_focus)
-                if used < _need and attempt < _MAX_ATTEMPTS - 1:
-                    _rlog(f"[학습 포커스] 사용 {used}/{len(study_focus)} — 과반 미달"
-                          f" (누락: {', '.join(missing)}) → 재시도")
-                    sentences = []
-                elif used < _need:
-                    _rlog(f"[학습 포커스] 사용 {used}/{len(study_focus)} — 과반 미달이나"
-                          f" 마지막 시도이므로 완화 채택 (누락: {', '.join(missing)})")
-                else:
-                    _rlog(f"[학습 포커스] 사용 {used}/{len(study_focus)}"
-                          + (f" (누락: {', '.join(missing)})" if missing else " — 전부 사용"))
+                _rlog(f"[학습 포커스] 사용 {used}/{len(study_focus)}"
+                      + (f" (미사용: {', '.join(missing)})" if missing else " — 전부 사용"))
             if sentences:
                 used_focus = []
                 if study_focus:
@@ -1570,11 +1665,13 @@ class Deps:
     def __init__(self, gemini: GeminiClient = None,
                  history: StudyHistoryStore = None,
                  news: NewsSource = None,
-                 mailer: Mailer = None):
+                 mailer: Mailer = None,
+                 proofreader: Proofreader = None):
         self.gemini = gemini or GeminiClient()
         self.history = history or StudyHistoryStore()
         self.news = news or NewsSource()
         self.mailer = mailer or Mailer()
+        self.proofreader = proofreader or Proofreader()
 
 # ── 메인 ──────────────────────────────────────────────
 def main(deps: Deps = None):
