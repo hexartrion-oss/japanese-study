@@ -8,6 +8,7 @@ import random
 import smtplib
 import datetime
 import platform
+from email.utils import parsedate_to_datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.base import MIMEBase
 from email.mime.text import MIMEText
@@ -55,6 +56,10 @@ STUDY_HISTORY_WINDOW = 20
 ENDING_PHRASE_LEN = 8
 ENDING_PHRASE_WINDOW = 10
 ENDING_PHRASE_MIN_RUNS = 3
+# 같은 뉴스 기사 재사용 방지용 — 최근 채택한 기사(제목·URL) 보관 개수 (평일 기준 약 1년 이상)
+ARTICLE_HISTORY_WINDOW = 300
+# 이보다 오래된 기사는 쓰지 않는다. 피드 갱신이 멈추면 같은 기사만 돌게 되므로 그 감지도 겸한다.
+ARTICLE_MAX_AGE_DAYS = 7
 
 # ── 수동 실행(workflow_dispatch) 전용 설정 ─────────────
 # 아래 기능은 전부 수동 실행에서만 발동한다. 스케줄 실행은 기존 동작 그대로.
@@ -82,14 +87,15 @@ HEADERS = {
 }
 
 # N2 이상만 사용하는 NHK RSS
+# (구 주소 www3.nhk.or.jp/rss/news/ 는 응답은 하지만 2026-08-09 이후 갱신이 멈췄다)
 NHK_RSS_LIST = [
-    "https://www3.nhk.or.jp/rss/news/cat0.xml",
-    "https://www3.nhk.or.jp/rss/news/cat1.xml",
-    "https://www3.nhk.or.jp/rss/news/cat2.xml",
-    "https://www3.nhk.or.jp/rss/news/cat3.xml",
-    "https://www3.nhk.or.jp/rss/news/cat4.xml",
-    "https://www3.nhk.or.jp/rss/news/cat5.xml",
-    "https://www3.nhk.or.jp/rss/news/cat6.xml",
+    "https://news.web.nhk/n-data/conf/na/rss/cat0.xml",
+    "https://news.web.nhk/n-data/conf/na/rss/cat1.xml",
+    "https://news.web.nhk/n-data/conf/na/rss/cat2.xml",
+    "https://news.web.nhk/n-data/conf/na/rss/cat3.xml",
+    "https://news.web.nhk/n-data/conf/na/rss/cat4.xml",
+    "https://news.web.nhk/n-data/conf/na/rss/cat5.xml",
+    "https://news.web.nhk/n-data/conf/na/rss/cat6.xml",
 ]
 
 # Gemini 안전필터가 차단할 가능성 높은 키워드 (N2 이상 RSS용)
@@ -452,13 +458,12 @@ def _get_topic_pool(label: str) -> list:
 
 # ── Gemini API 공통 호출 ──────────────────────────────
 # gemini-2.0-flash / gemini-2.0-flash-lite는 2026-06-01부로 Google이 서비스 종료함.
-# 2.5세대를 우선 유지하고, gemini-3-flash-preview를 2.5-flash-lite 다음
-# 폴백으로 추가(실제 호출 검증 완료 — 1차 시도에서 20문장 정상 생성,
-# thinking 절단 없음). 마지막 폴백은 3.5 → 3.6 순으로 유지.
+# gemini-3-flash-preview도 404(2026-12-16 확인)로 더는 쓸 수 없어 제외함.
+# 2.5세대를 우선 유지하고, 마지막 폴백은 3.5 → 3.6 순으로 유지.
 # gemini-3.6-flash는 3.5가 서비스 종료되는 경우를 대비한 예비 폴백 —
 # 아직 사용 이력이 없다면 무료 등급에서 실제로 제공되는지 미검증 상태이니
 # 이 모델까지 폴백이 내려가는 로그가 보이면 결과를 확인할 것.
-_GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.6-flash"]
+_GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash"]
 
 class GeminiClient:
     """Gemini 호출 의존성. 모델 목록·재시도 정책을 바꿀 때는 호출부 함수 본문을
@@ -473,8 +478,10 @@ class GeminiClient:
         """SDK 미설치·키 미설정 시 False — 호출부의 조기 반환 판단에 사용."""
         return bool(GEMINI_AVAILABLE and self.api_key)
 
-    def generate(self, prompt: str, temperature: float = 0.1, max_tokens: int = 1024) -> str:
-        """quota/503 오류 시 대기 후 재시도, 모델 폴백 포함."""
+    def generate(self, prompt: str, temperature: float = 0.1, max_tokens: int = 1024,
+                 json_output: bool = False, thinking_budget: int = 0) -> str:
+        """quota/503 오류 시 대기 후 재시도, 모델 폴백 포함.
+        thinking_budget은 2.5 계열에만 적용된다(max_tokens를 함께 소모하므로 여유를 둘 것)."""
         if not self.available:
             return ""
         client = google_genai.Client(api_key=self.api_key)
@@ -491,8 +498,10 @@ class GeminiClient:
                     # 응답이 절단(5~7줄)되므로 thinking을 비활성화
                     if "2.5" in model_id:
                         config_kwargs["thinking_config"] = genai_types.ThinkingConfig(
-                            thinking_budget=0
+                            thinking_budget=thinking_budget
                         )
+                    if json_output:
+                        config_kwargs["response_mime_type"] = "application/json"
                     response = client.models.generate_content(
                         model=model_id,
                         contents=prompt,
@@ -717,6 +726,17 @@ def pick_topic(label: str) -> tuple:
     return topic, ""
 
 # ── N2 이상: NHK RSS 크롤링 ──────────────────────────
+def _is_stale(pub_date: str) -> bool:
+    """기사 발행일이 ARTICLE_MAX_AGE_DAYS보다 오래됐는지. 날짜를 읽을 수 없으면 통과시킨다."""
+    try:
+        published = parsedate_to_datetime(pub_date)
+    except (TypeError, ValueError):
+        return False
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=datetime.timezone.utc)
+    age = datetime.datetime.now(datetime.timezone.utc) - published
+    return age > datetime.timedelta(days=ARTICLE_MAX_AGE_DAYS)
+
 class NewsSource:
     """뉴스 제목 수집 의존성. 피드 목록·필터·수집 방식을 바꿀 때는 호출부를
     고치는 대신 이 클래스를 교체(또는 다른 구현을 주입)한다."""
@@ -726,9 +746,13 @@ class NewsSource:
         self.headers = dict(headers) if headers else dict(HEADERS)
         self.timeout = timeout
 
-    def fetch_titles(self, count: int = 10) -> list:
-        """RSS에서 뉴스 제목 수집. 차단 키워드 포함 제목은 미리 제거."""
+    def fetch_titles(self, count: int = 10, used_articles: list = None) -> list:
+        """RSS에서 뉴스 제목 수집. 차단 키워드 포함 제목, 이미 사용한 기사
+        (제목 또는 URL 일치), 오래된 기사는 미리 제거."""
         collected = []
+        # 같은 기사가 여러 피드에 실리므로 이번에 수집한 것도 seen에 더해 중복을 막는다
+        seen = {v for a in (used_articles or []) for v in (a["title"], a["url"]) if v}
+        skipped_used = skipped_stale = 0
         rss_urls = self.feeds[:]
         random.shuffle(rss_urls)
         for rss_url in rss_urls:
@@ -737,7 +761,7 @@ class NewsSource:
             try:
                 r = requests.get(rss_url, headers=self.headers, timeout=self.timeout)
                 r.raise_for_status()
-                soup = BeautifulSoup(r.text, "xml")
+                soup = BeautifulSoup(r.content, "xml")
                 items = soup.find_all("item")
                 random.shuffle(items)
                 for item in items:
@@ -749,15 +773,26 @@ class NewsSource:
                     url = l.text.strip()
                     if not is_japanese(title):
                         continue
+                    if title in seen or url in seen:
+                        skipped_used += 1
+                        continue
+                    d = item.find("pubDate")
+                    if d and _is_stale(d.text.strip()):
+                        skipped_stale += 1
+                        continue
                     if has_block_keyword(title):
                         print(f"[RSS 필터] 차단 키워드 포함 제목 제외: {title}")
                         continue
                     collected.append((title, url))
+                    seen.update((title, url))
                     if len(collected) >= count:
                         break
             except Exception as e:
                 print(f"RSS crawl failed ({rss_url}): {e}")
-        print(f"RSS 수집 완료: {len(collected)}개")
+        _rlog(f"RSS 수집 완료: {len(collected)}개"
+              f" (중복 제외 {skipped_used}개, {ARTICLE_MAX_AGE_DAYS}일 경과 제외 {skipped_stale}개)")
+        if not collected and skipped_stale:
+            _rlog("[경고] RSS에 최근 기사가 없음 — 피드 갱신 중단 의심, NHK RSS 주소 변경 여부 확인 필요")
         return collected
 
 def select_title_with_gemini(title_pairs: list, label: str, gemini: GeminiClient) -> tuple:
@@ -874,9 +909,11 @@ class StudyHistoryStore:
                 "grammar": [str(x) for x in data.get("grammar", [])],
                 "idiom": [str(x) for x in data.get("idiom", [])],
                 "ending_phrases": [[str(p) for p in run] for run in data.get("ending_phrases", [])],
+                "articles": [{"title": str(a.get("title", "")), "url": str(a.get("url", ""))}
+                             for a in data.get("articles", [])],
             }
         except (OSError, ValueError):
-            return {"grammar": [], "idiom": [], "ending_phrases": []}
+            return {"grammar": [], "idiom": [], "ending_phrases": [], "articles": []}
 
     def extract_ending_phrases(self, sentences: list) -> list:
         """문장별 끝맺음 마지막 ending_len자(종결부호 제외)를 추출.
@@ -901,8 +938,8 @@ class StudyHistoryStore:
                 counts[p] = counts.get(p, 0) + 1
         return [p for p, c in counts.items() if c >= self.ending_min_runs]
 
-    def record(self, study_focus: list, sentences: list):
-        """오늘 실제로 채택된 학습 항목과 문장 끝맺음 구절을 이력에 반영하고
+    def record(self, study_focus: list, sentences: list, title: str = "", url: str = ""):
+        """오늘 실제로 채택된 학습 항목, 문장 끝맺음 구절, 뉴스 기사(url이 있을 때만)를 이력에 반영하고
         각각 최근 윈도우만 남겨 저장. 실패해도 본 실행(PDF/메일 발송)에 영향
         주지 않도록 예외를 삼킨다."""
         hist = self.load()
@@ -915,6 +952,8 @@ class StudyHistoryStore:
         ending_phrases = self.extract_ending_phrases(sentences)
         if ending_phrases:
             hist["ending_phrases"] = (hist["ending_phrases"] + [ending_phrases])[-self.ending_window:]
+        if url:
+            hist["articles"] = (hist["articles"] + [{"title": title, "url": url}])[-ARTICLE_HISTORY_WINDOW:]
         try:
             with open(self.path, "w", encoding="utf-8") as f:
                 json.dump(hist, f, ensure_ascii=False, indent=2)
@@ -930,9 +969,9 @@ class StudyHistoryStore:
             candidates = pool
         return random.sample(candidates, min(n, len(candidates)))
 
-def _gemini_study_focus(business: bool, gemini: GeminiClient,
+def _gemini_study_focus(theme: str, business: bool, gemini: GeminiClient,
                         history: StudyHistoryStore, include_idiom: bool = True) -> list:
-    """오늘의 학습 항목을 Gemini가 능동 선정. (종류, 표시문, 검증키) 리스트 반환.
+    """주제(theme)에 자연스럽게 어울리는 학습 항목을 Gemini가 능동 선정. (종류, 표시문, 검증키) 리스트 반환.
     JLPT N1/N0: N1 문법 3 + 관용표현 2 / JPT 800·900: N1 문법 3만 (관용 제외 —
     JPT는 관용표현을 배우는 용도가 아님). 실패 시 고정 풀 폴백.
     직전까지 다룬 항목(최근 window회)은 프롬프트에서 회피 지시하고,
@@ -962,7 +1001,11 @@ def _gemini_study_focus(business: bool, gemini: GeminiClient,
         avoid_part += f"・文法は直近で既に扱った次の項目と同じものを選ばないこと：{avoid_grammar}\n"
     if avoid_idiom:
         avoid_part += f"・慣用表現は直近で既に扱った次の項目と同じものを選ばないこと：{avoid_idiom}\n"
-    prompt = f"""あなたは日本語教育の専門家です。今日の読み物に組み込む学習項目を、あなた自身が自由に選んでください。
+    prompt = f"""あなたは日本語教育の専門家です。次のテーマの読み物に添える学習項目を選んでください。
+
+【テーマ】「{theme}」（{'ビジネス文書' if business else 'だ・である調の解説記事'}）
+
+このテーマの文章の中で、無理なく自然に使える項目だけを選ぶこと。テーマや文体に合わない項目は選ばないこと。
 学習者が毎回新しい語彙・表現に触れられるよう、同じ項目の繰り返しを避けることが重要です。
 
 {items_part}
@@ -1029,7 +1072,7 @@ def write_story_with_gemini(theme: str, label: str, gemini: GeminiClient,
             seed_lines = (
                 f"・「{_sd}」の本文として書くこと"
                 f"（件名・宛名・挨拶・署名は書かない）\n"
-                f"・今日の敬語フォーカス：次の2種類の敬語表現を本文の中で必ず自然に使うこと\n"
+                f"・今日の敬語フォーカス：次の2種類の敬語表現のうち、場面に自然に合うものを正確に使うこと（無理に使わない）\n"
                 f"　　1. {_sf[0]}\n"
                 f"　　2. {_sf[1]}"
             )
@@ -1081,7 +1124,7 @@ def write_story_with_gemini(theme: str, label: str, gemini: GeminiClient,
   丁寧語（「〜でございます」「〜ております」等）を自然に組み合わせて使うこと
 ・ビジネスメール・報告書・依頼文・議事録など実際の実務場面で使われる表現を中心にすること
 ・文末表現の偏り禁止：「〜申し上げます」「〜所存です」「〜いたします」「〜させていただきます」「〜てまいります」など、同じ文末表現は文書全体で2回まで。同じ文末を2文連続で使わない
-・謙譲語だけに偏らず、読み手・相手（社外の取引先・顧客）の行為への尊敬語（ご覧になる・おっしゃる・お越しになる・ご確認なさる等）も3文以上で使うこと
+・謙譲語だけに偏らず、読み手・相手（社外の取引先・顧客）の行為への尊敬語（ご覧になる・おっしゃる・お越しになる・ご確認なさる等）も場面に応じて自然に使うこと
 {_NO_FILLER_RULE}
 ・感情描写や登場人物の心理描写は禁止"""
         scene_instruction = "に関するビジネス文書（敬語を用いた実務文）"
@@ -1170,13 +1213,15 @@ def write_story_with_gemini(theme: str, label: str, gemini: GeminiClient,
     if study_focus:
         _g = [d for k, d, _ in study_focus if k == "문법"]
         _i = [d for k, d, _ in study_focus if k == "관용"]
-        extra_block += "【今日の学習項目 — 本文に必ず織り込むこと】\n"
+        extra_block += "【今日の学習項目の候補 — テーマと文脈に自然に合うものだけ使うこと】\n"
         if _g:
-            extra_block += ("・次のN1文法パターンをそれぞれ1回以上、自然な文脈で使うこと\n"
+            extra_block += ("・N1文法パターンの候補\n"
                             + "".join(f"　　・{x}\n" for x in _g))
         if _i:
-            extra_block += ("・次の慣用表現をそれぞれ1回以上、自然な文脈で使うこと\n"
+            extra_block += ("・慣用表現の候補\n"
                             + "".join(f"　　・{x}\n" for x in _i))
+        extra_block += ("・全部使う必要はない。合うものがなければ一つも使わなくてよい\n"
+                        "・使う場合は、活用・接続・意味を正確に守ること\n")
     avoid_endings = history.overused_endings()
     if avoid_endings:
         _rlog(f"[문말 회피] 최근 {history.ending_min_runs}회 이상 반복된 표현 회피 지시: "
@@ -1217,6 +1262,101 @@ def write_story_with_gemini(theme: str, label: str, gemini: GeminiClient,
 
     return raw_lines
 
+# ── 문법 검수 ─────────────────────────────────────────
+# 글을 쓴 모델(gemini-2.5-flash)이 자기 글을 검수하지 않도록 다른 모델을 먼저 쓴다.
+# 성능이 낮은 flash-lite는 검수에 쓰지 않는다.
+_PROOFREAD_MODELS = ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-2.5-flash"]
+_PROOFREAD_ROUNDS = 3  # 검사 횟수 상한 (검사 → 교정 → 재검사 → 교정 → 재검사)
+# 검수기 점검용 오문 — 매번 1개를 섞어 보내고, 이를 못 잡으면 그 검수 결과를 믿지 않는다.
+# (모두 과거에 실제로 생성된 오문이다)
+_PROOFREAD_CANARIES = [
+    "深刻な課題を解決すべくして、主要な国際団体は新しい基準の策定に乗り出した。",
+    "大規模な協定の締結には数年を要することが多く、道のりは決して平坦くもなんともない。",
+    "保護主義的な姿勢に固執することは、長期的な国益につながるまじきことと言える。",
+]
+
+class ProofreadUnavailable(RuntimeError):
+    """검수를 실행하지 못했거나 결과를 믿을 수 없음 — 발송하지 않고 실행을 실패 처리한다."""
+
+class Proofreader:
+    """문법 검수 의존성. 검수 모델·방식을 바꿀 때는 호출부를 고치는 대신
+    이 클래스를 교체(또는 다른 구현을 주입)한다."""
+
+    def __init__(self, gemini: GeminiClient = None, rounds: int = _PROOFREAD_ROUNDS):
+        self.gemini = gemini or GeminiClient(models=_PROOFREAD_MODELS)
+        self.rounds = rounds
+
+    def _ask(self, prompt: str, count: int) -> list:
+        """검수 요청 1회. 형식이 올바른 오류 목록을 반환하고, 아니면 None."""
+        raw = self.gemini.generate(prompt, temperature=0.0, max_tokens=12000,
+                                   json_output=True, thinking_budget=4096)
+        try:
+            data = json.loads(raw)
+            if data["checked"] != count:
+                return None
+            return [{"line": int(e["line"]), "wrong": str(e["wrong"]),
+                     "corrected": sanitize_text(str(e["corrected"])).strip(),
+                     "reason": str(e["reason"])} for e in data["errors"]]
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    def _find_errors(self, sentences: list, study_focus: list) -> list:
+        """문장별 오류 목록. 점검용 오문을 놓치거나 응답이 깨지면 1회 더 시도한다."""
+        for canary in random.sample(_PROOFREAD_CANARIES, 2):
+            lines = sentences + [canary]
+            numbered = "\n".join(f"{i}. {x}" for i, x in enumerate(lines, 1))
+            focus = "".join(f"・{d}\n" for _, d, _ in (study_focus or [])) or "・なし\n"
+            errors = self._ask(f"""あなたは日本語教材の校正者です。学習者に誤った日本語を教えないことが目的です。
+次の番号付きの各文を1文ずつ独立に調べ、明らかな誤りだけを報告してください。
+
+【調べること】
+・活用、接続、助詞、呼応の誤り
+・文法パターンや慣用表現の、形・意味・使う場面の誤り（実際には使われない言い方を含む）
+・語の意味の誤り、主語と述語のねじれ
+
+【報告しないこと】
+・文体の好みや、正しい文をより良くするだけの提案
+・文の内容や事実関係
+
+【学習項目】次の項目は無理に使われて誤用になりやすいので、特に注意して調べること
+{focus}
+【修正のしかた】
+・文体と意味を保ち、誤りのない自然な1文に直す
+・学習項目がその文脈に合わない場合は、その項目を使わない普通の言い方に直す
+
+【文】
+{numbered}
+
+【出力形式】次のJSONだけを出力する。誤りがなければerrorsは空の配列にする
+{{"checked": 調べた文の総数, "errors": [{{"line": 番号, "wrong": "誤っている部分", "corrected": "修正後の文全体", "reason": "理由（韓国語で短く）"}}]}}""", len(lines))
+            if errors is None:
+                _rlog("[문법 검수] 응답 없음 또는 형식 오류")
+                continue
+            if not any(e["line"] == len(lines) for e in errors):
+                _rlog(f"[문법 검수] 점검용 오문을 놓침 — 결과를 신뢰하지 않음: {canary}")
+                continue
+            return [e for e in errors if e["line"] != len(lines)]
+        raise ProofreadUnavailable("[중단] 문법 검수를 완료하지 못해 PDF/이메일 전송을 건너뜁니다.")
+
+    def proofread(self, sentences: list, study_focus: list = None) -> list:
+        """오류가 하나도 없다고 확인된 본문을 반환. 교정해도 오류가 남으면 빈 리스트."""
+        result = list(sentences)
+        for round_no in range(1, self.rounds + 1):
+            # A/B 제목 줄은 검수 대상이 아니므로 본문 위치만 뽑아 번호를 붙인다
+            body = [i for i, x in enumerate(result) if x not in _SECTION_HEADERS]
+            errors = self._find_errors([result[i] for i in body], study_focus)
+            if not errors:
+                _rlog(f"[문법 검수] 통과 ({round_no}회차, {len(body)}문장)")
+                return result
+            for e in errors:
+                _rlog(f"[문법 검수] {round_no}회차 오류: {e['wrong']} → {e['corrected']} ({e['reason']})")
+                fixed = e["corrected"]
+                if (1 <= e["line"] <= len(body) and "\n" not in fixed and is_japanese(fixed)
+                        and len(fixed) >= 10 and _sentence_ends_properly(fixed)):
+                    result[body[e["line"] - 1]] = fixed
+        _rlog(f"[문법 검수] {self.rounds}회 검사 후에도 오류가 남음 — 이 글은 사용하지 않음")
+        return []
+
 # ── 메인 흐름 ─────────────────────────────────────────
 def _retry_theme(label: str, tried_titles: set) -> str:
     """재시도용 새 주제를 주제 풀에서 선택 (중복 회피). 호출부 2곳 공용."""
@@ -1231,20 +1371,12 @@ def fetch_study_lines(label: str, deps: "Deps", force_business: bool = False) ->
     N3/N4: 주제 풀 → 바로 문장 생성
     N2 이상: NHK RSS → 제목 선택 → 문장 생성
     Gemini 503/안전필터 차단 시 → 다른 주제로 재시도
-    deps: 외부 의존성 묶음(Gemini·이력 저장소·뉴스 소스) — 테스트/교체 시 이것만 바꾼다.
+    deps: 외부 의존성 묶음(Gemini·이력 저장소·뉴스 소스·문법 검수) — 테스트/교체 시 이것만 바꾼다.
     force_business: (경어) 카테고리 전용 — 비즈니스 상황 + 경어 문서 강제.
     경어 발동 경로는 이것 하나뿐이다 (확률 굴림 폐지, 무표기·JPT 레벨은 전부 논술체).
     """
     use_rss = label in RSS_LEVELS
     keigo_business = False
-
-    # 학습 포커스: JLPT N1/N0 = 문법 3 + 관용 2, JPT 800/900 = 문법 3만 (관용 제외)
-    study_focus = []
-    if label in {"JLPT N1", "JLPT N0"}:
-        study_focus = _gemini_study_focus(force_business, deps.gemini, deps.history)
-    elif label in {"JPT 800", "JPT 900"}:
-        study_focus = _gemini_study_focus(force_business, deps.gemini, deps.history,
-                                          include_idiom=False)
 
     if force_business:
         selected_title, selected_url = pick_topic(label)
@@ -1254,9 +1386,10 @@ def fetch_study_lines(label: str, deps: "Deps", force_business: bool = False) ->
         keigo_business = True
 
     if use_rss:
-        title_pairs = deps.news.fetch_titles(count=10)
+        title_pairs = deps.news.fetch_titles(
+            count=10, used_articles=deps.history.load()["articles"])
         if not title_pairs:
-            print("[RSS 실패] 폴백 주제 사용")
+            _rlog("[RSS 실패] 폴백 주제 사용")
             # RSS 폴백은 논술체 생성 경로이므로 논술형 주제로 통일
             fallback = {
                 "JLPT N2": "仕事と社会生活", "JPT 600": "仕事と社会生活",
@@ -1279,8 +1412,17 @@ def fetch_study_lines(label: str, deps: "Deps", force_business: bool = False) ->
     sentences = []
     tried_titles = {selected_title}
 
+    # 학습 포커스: JLPT N1/N0 = 문법 3 + 관용 2, JPT 800/900 = 문법 3만 (관용 제외).
+    # 주제가 정해진 뒤에 고르고, 주제가 바뀌면 다시 고른다.
+    study_focus = []
+    focus_theme = None
+
     _MAX_ATTEMPTS = 4
     for attempt in range(_MAX_ATTEMPTS):
+        if label in KEIGO_LEVELS and focus_theme != selected_title:
+            study_focus = _gemini_study_focus(selected_title, force_business, deps.gemini, deps.history,
+                                              include_idiom=label in {"JLPT N1", "JLPT N0"})
+            focus_theme = selected_title
         raw_lines = write_story_with_gemini(selected_title, label, deps.gemini, deps.history,
                                             attempt=attempt,
                                             business_doc=keigo_business,
@@ -1288,27 +1430,22 @@ def fetch_study_lines(label: str, deps: "Deps", force_business: bool = False) ->
 
         if raw_lines:
             sentences = validate_sentences(raw_lines, label, keigo_doc=keigo_business)
+            if sentences:
+                sentences = deps.proofreader.proofread(sentences, study_focus)
+                if sentences:
+                    sentences = validate_sentences(sentences, label, keigo_doc=keigo_business)
             if sentences and study_focus:
-                # 과반 게이트: 항목 과반 이상 실제 사용되어야 채택 (5개→3, 3개→2).
-                # 단, 마지막 시도는 미달이어도 완화 채택 (당일 발송 실패 방지)
-                _need = len(study_focus) // 2 + 1
+                # 사용 개수는 기록만 한다. 미달을 이유로 다시 쓰게 하면 억지 사용(오문)을 부른다.
                 used, missing = _focus_usage(sentences, study_focus)
-                if used < _need and attempt < _MAX_ATTEMPTS - 1:
-                    _rlog(f"[학습 포커스] 사용 {used}/{len(study_focus)} — 과반 미달"
-                          f" (누락: {', '.join(missing)}) → 재시도")
-                    sentences = []
-                elif used < _need:
-                    _rlog(f"[학습 포커스] 사용 {used}/{len(study_focus)} — 과반 미달이나"
-                          f" 마지막 시도이므로 완화 채택 (누락: {', '.join(missing)})")
-                else:
-                    _rlog(f"[학습 포커스] 사용 {used}/{len(study_focus)}"
-                          + (f" (누락: {', '.join(missing)})" if missing else " — 전부 사용"))
+                _rlog(f"[학습 포커스] 사용 {used}/{len(study_focus)}"
+                      + (f" (미사용: {', '.join(missing)})" if missing else " — 전부 사용"))
             if sentences:
                 used_focus = []
                 if study_focus:
                     text = "".join(sentences)
                     used_focus = [item for item in study_focus if item[2] and item[2] in text]
-                deps.history.record(used_focus, sentences)
+                deps.history.record(used_focus, sentences,
+                                    title=selected_title, url=selected_url)
                 return selected_title, selected_url, sentences, keigo_business
 
             if use_rss and len(title_pairs) > 1:
@@ -1532,11 +1669,13 @@ class Deps:
     def __init__(self, gemini: GeminiClient = None,
                  history: StudyHistoryStore = None,
                  news: NewsSource = None,
-                 mailer: Mailer = None):
+                 mailer: Mailer = None,
+                 proofreader: Proofreader = None):
         self.gemini = gemini or GeminiClient()
         self.history = history or StudyHistoryStore()
         self.news = news or NewsSource()
         self.mailer = mailer or Mailer()
+        self.proofreader = proofreader or Proofreader()
 
 # ── 메인 ──────────────────────────────────────────────
 def main(deps: Deps = None):
